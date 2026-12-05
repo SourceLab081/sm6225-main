@@ -12,6 +12,7 @@
 #include <linux/fs.h>
 #include <linux/atomic.h>
 #include <linux/page-flags.h>
+#include <linux/xarray.h>
 #include <asm/page.h>
 
 struct notifier_block;
@@ -128,6 +129,10 @@ union swap_header {
  */
 struct reclaim_state {
 	unsigned long reclaimed_slab;
+#ifdef CONFIG_LRU_GEN
+	/* per-thread mm walk data */
+	struct lru_gen_mm_walk *mm_walk;
+#endif
 };
 
 #ifdef __KERNEL__
@@ -231,6 +236,10 @@ struct swap_cluster_list {
  */
 struct swap_info_struct {
 	unsigned long	flags;		/* SWP_USED etc: see above */
+#ifdef CONFIG_LRU_GEN
+	/* Eviction tokens retained until the 4.19 swapin charge is committed. */
+	struct xarray lru_gen_shadow;
+#endif
 	signed short	prio;		/* swap priority of this type */
 	struct plist_node list;		/* entry in swap_active_head */
 	signed char	type;		/* strange name for an index */
@@ -287,6 +296,30 @@ struct swap_info_struct {
 					   */
 };
 
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_SWAP)
+void lru_gen_store_swap_shadow(swp_entry_t entry, void *shadow,
+			       unsigned int nr_pages);
+void *lru_gen_take_swap_shadow(swp_entry_t entry);
+void lru_gen_clear_swap_shadows(struct swap_info_struct *si,
+			       unsigned long offset, unsigned int nr_entries);
+#else
+static inline void lru_gen_store_swap_shadow(swp_entry_t entry, void *shadow,
+					     unsigned int nr_pages)
+{
+}
+
+static inline void *lru_gen_take_swap_shadow(swp_entry_t entry)
+{
+	return NULL;
+}
+
+static inline void lru_gen_clear_swap_shadows(struct swap_info_struct *si,
+					   unsigned long offset,
+					   unsigned int nr_entries)
+{
+}
+#endif
+
 #ifdef CONFIG_64BIT
 #define SWAP_RA_ORDER_CEILING	5
 #else
@@ -311,17 +344,12 @@ void *workingset_eviction(struct address_space *mapping, struct page *page);
 void workingset_refault(struct page *page, void *shadow);
 void workingset_activation(struct page *page);
 
-/* Do not use directly, use workingset_lookup_update */
-void workingset_update_node(struct radix_tree_node *node);
-
-/* Returns workingset_update_node() if the mapping has shadow entries. */
-#define workingset_lookup_update(mapping)				\
-({									\
-	radix_tree_update_node_t __helper = workingset_update_node;	\
-	if (dax_mapping(mapping) || shmem_mapping(mapping))		\
-		__helper = NULL;					\
-	__helper;							\
-})
+/* Only track the nodes of mappings with shadow entries */
+void workingset_update_node(struct xa_node *node);
+#define mapping_set_update(xas, mapping) do {				\
+	if (!dax_mapping(mapping) && !shmem_mapping(mapping))		\
+		xas_set_update(xas, workingset_update_node);		\
+} while (0)
 
 /* linux/mm/page_alloc.c */
 extern unsigned long totalreserve_pages;
@@ -345,6 +373,7 @@ extern void lru_add_drain_cpu(int cpu);
 extern void lru_add_drain_all(void);
 extern void rotate_reclaimable_page(struct page *page);
 extern void deactivate_file_page(struct page *page);
+extern void deactivate_page(struct page *page);
 extern void mark_page_lazyfree(struct page *page);
 extern void swap_setup(void);
 
@@ -415,7 +444,7 @@ extern void show_swap_cache_info(void);
 extern int add_to_swap(struct page *page);
 extern int add_to_swap_cache(struct page *, swp_entry_t, gfp_t);
 extern int __add_to_swap_cache(struct page *page, swp_entry_t entry);
-extern void __delete_from_swap_cache(struct page *);
+extern void __delete_from_swap_cache(struct page *, swp_entry_t entry);
 extern void delete_from_swap_cache(struct page *);
 extern void free_page_and_swap_cache(struct page *);
 extern void free_pages_and_swap_cache(struct page **, int);
@@ -569,7 +598,8 @@ static inline int add_to_swap_cache(struct page *page, swp_entry_t entry,
 	return -1;
 }
 
-static inline void __delete_from_swap_cache(struct page *page)
+static inline void __delete_from_swap_cache(struct page *page,
+							swp_entry_t entry)
 {
 }
 
